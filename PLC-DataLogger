@@ -1,0 +1,115 @@
+from pymodbus.client import ModbusTcpClient
+import struct
+import pyodbc
+import os
+import time
+from datetime import datetime
+
+#  CONFIGURATION
+PLC_IP = "192.168.3.5"
+PORT = 502
+POLL_SECONDS = 15
+DB_PATH = r"C:\Users\User\Documents\ABB DataLogger\abb data logger.mdb"
+TEMP_MIN = 2.0
+TEMP_MAX = 8.0
+
+def regs_to_float_le(r1, r2):
+    return struct.unpack("<f", struct.pack("<HH", r1, r2))[0]
+
+def get_db_connection():
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    conn_str = f"DRIVER={{Microsoft Access Driver (*.mdb, *.accdb)}};DBQ={DB_PATH};"
+    return pyodbc.connect(conn_str)
+
+def init_db():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE temperature_logs (
+                id AUTOINCREMENT PRIMARY KEY,
+                ts DATETIME NOT NULL,
+                temp1 REAL,
+                alert TEXT
+            )
+        """)
+        conn.commit()
+        print(" Table created in .accdb")
+    except Exception as e:
+        err_msg = str(e).lower()
+        if "already exists" in err_msg or ("table" in err_msg and "exists" in err_msg):
+            print(" Table already exists")
+        else:
+            print(f" Init Error: {e}")
+            raise
+    finally:
+        if 'cur' in locals(): cur.close()
+        if 'conn' in locals(): conn.close()
+
+def check_alert(t1):
+    if t1 < TEMP_MIN or t1 > TEMP_MAX:
+        return f"T1 out of range: {t1:.2f}°C"
+    return ""
+
+def save_reading(temp1, alert_text):
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO temperature_logs (ts, temp1, alert) VALUES (?, ?, ?)",
+            (datetime.now(), temp1, alert_text)
+        )
+        conn.commit()
+        print(f"Saved: T1={temp1:.2f}°C")
+    except Exception as e:
+        print(f"Save Error: {e}")
+    finally:
+        if 'cur' in locals(): cur.close()
+        if 'conn' in locals(): conn.close()
+
+def read_temperatures(client):
+    try:
+        result = client.read_holding_registers(0, count=10)
+        if result.isError():
+            return None
+        regs = result.registers
+        if len(regs) < 4:
+            return None
+        return regs_to_float_le(regs[2], regs[3])
+    except Exception as e:
+        print(f"Read Error: {e}")
+        return None
+
+def main():
+    print("Initializing DB...")
+    init_db()
+    print(f"PLC logger started. Polling every {POLL_SECONDS}s...")
+
+    try:
+        while True:
+            client = ModbusTcpClient(PLC_IP, port=PORT, timeout=3.0)
+            client.unit_id = 1  
+            if client.connect():
+                t1 = read_temperatures(client)
+                client.close()
+            else:
+                print("PLC Connection Failed")
+                t1 = None
+
+            if t1 is not None:
+                alert = check_alert(t1)
+                timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                line = f"[{timestamp}] T1={t1:.2f}°C"
+                if alert:
+                    line += f"   ALERT: {alert}"
+                print(line)
+                save_reading(t1, alert)
+            else:
+                print("Read error - retrying next cycle...")
+
+            time.sleep(POLL_SECONDS)
+    except KeyboardInterrupt:
+        print("\n Stopped by user.")
+
+if __name__ == "__main__":
+    main()
